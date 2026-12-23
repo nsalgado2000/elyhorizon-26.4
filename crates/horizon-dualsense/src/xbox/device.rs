@@ -2,6 +2,8 @@
 //! (a Bluetooth report can take milliseconds), so the game only hands over what the pad should
 //! do.
 use crate::dualshock;
+#[cfg(not(target_os = "ios"))]
+use crate::retry::{RETRY_INTERVAL, RetryBudget};
 #[cfg(windows)]
 use crate::xbox::wgi;
 use crate::xbox::{Motors, Target};
@@ -577,15 +579,51 @@ pub struct Link {
 }
 
 impl Link {
-    /// Start the thread and look for the pad `target` names.
+    /// Start the thread and look for the pad `target` names. Where the output is turned off
+    /// ([`crate::output_allowed`]) no thread starts and the Link stays closed.
     #[cfg(not(target_os = "ios"))]
     pub fn start(target: Target) -> Link {
+        if !crate::output_allowed() {
+            return Link::closed();
+        }
+        Link::spawn(move |open, rx| Writer::new(open, target).run(rx))
+    }
+
+    /// Write to the pad `target` names from now on, without waiting here for the old thread, which
+    /// may be in the middle of a slow scan or write: the new one does, so the two never hold the
+    /// same pad at once.
+    #[cfg(not(target_os = "ios"))]
+    pub fn retarget(&mut self, target: Target) {
+        if crate::output_allowed() {
+            self.replace(move |open, rx| Writer::new(open, target).run(rx));
+        }
+    }
+
+    /// No output on iOS.
+    #[cfg(target_os = "ios")]
+    pub fn retarget(&mut self, _target: Target) {}
+
+    /// Run `writer` in this Link's place once the old thread has stopped its motors and ended.
+    #[cfg(not(target_os = "ios"))]
+    fn replace(
+        &mut self,
+        writer: impl FnOnce(Arc<AtomicU8>, mpsc::Receiver<Message>) + Send + 'static,
+    ) {
+        let old = std::mem::replace(self, Link::closed());
+        *self = Link::spawn(move |open, rx| {
+            drop(old);
+            writer(open, rx);
+        });
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn spawn(writer: impl FnOnce(Arc<AtomicU8>, mpsc::Receiver<Message>) + Send + 'static) -> Link {
         let (tx, rx) = mpsc::channel();
         let open = Arc::new(AtomicU8::new(0));
         let shown = open.clone();
         let thread = std::thread::Builder::new()
             .name("xbox".into())
-            .spawn(move || Writer::new(shown, target).run(rx))
+            .spawn(move || writer(shown, rx))
             .map_err(|e| log::warn!("Horizon: Xbox output: {e}"))
             .ok();
         Link {
@@ -598,6 +636,11 @@ impl Link {
     /// No output on iOS: hidapi has no backend there. The Link never opens.
     #[cfg(target_os = "ios")]
     pub fn start(_target: Target) -> Link {
+        Link::closed()
+    }
+
+    /// A Link with no thread: it never opens a pad, and what it is told goes nowhere.
+    fn closed() -> Link {
         Link {
             tx: None,
             open: Arc::new(AtomicU8::new(0)),
@@ -653,6 +696,11 @@ impl Drop for Link {
 #[cfg(not(target_os = "ios"))]
 const SCAN_TRIES: u32 = 5;
 
+/// How long a vibration waits for the pad to open: past the next scan, not until a pad comes back
+/// minutes later.
+#[cfg(not(target_os = "ios"))]
+const RUMBLE_WAIT: Duration = Duration::from_secs(2);
+
 #[cfg(not(target_os = "ios"))]
 struct Writer {
     api: Option<HidApi>,
@@ -661,13 +709,16 @@ struct Writer {
     /// The pad this writer drives, not just the first one there is.
     target: Target,
     rumble: Rumble,
-    /// When the vibration's current step ends.
+    /// When the vibration's current step ends; `None` before it started, too.
     step_end: Option<Instant>,
+    /// A vibration that hasn't started by then is dropped.
+    start_by: Instant,
     /// The motors last written; `None` after (re)opening.
     sent: Option<Motors>,
     /// The DualShock 4 lightbar's colour, once the game set one: every report carries it, and a
     /// pad that comes back gets it again.
     light: Option<[u8; 3]>,
+    retry_budget: RetryBudget,
     scans_left: u32,
     next_scan: Instant,
 }
@@ -696,8 +747,10 @@ impl Writer {
             target,
             rumble: Vec::new(),
             step_end: None,
+            start_by: Instant::now(),
             sent: None,
             light: None,
+            retry_budget: RetryBudget::default(),
             scans_left: 1,
             next_scan: Instant::now(),
         }
@@ -705,8 +758,7 @@ impl Writer {
 
     fn run(mut self, rx: mpsc::Receiver<Message>) {
         loop {
-            let now = Instant::now();
-            if self.pad.is_none() && self.scans_left > 0 && now >= self.next_scan {
+            if self.pad.is_none() && self.scans_left > 0 && Instant::now() >= self.next_scan {
                 self.scan();
             }
             let wake = [
@@ -717,17 +769,14 @@ impl Writer {
             .flatten()
             .min();
             let message = match wake {
-                Some(at) => rx.recv_timeout(at.saturating_duration_since(now)),
+                Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match message {
-                Ok(Message::Rumble(rumble)) => {
-                    self.rumble = rumble;
-                    self.rumble.reverse();
-                    self.step_end = None;
-                }
+                Ok(Message::Rumble(rumble)) => self.queue(rumble),
                 Ok(Message::Light(colour)) => self.set_light(colour),
                 Ok(Message::Scan) => {
+                    self.retry_budget.reset();
                     // A pad that was unplugged while idle is found again by a write that fails;
                     // a hidapi zero-timeout read is not a liveness check on Windows (its overlapped
                     // read reports ERROR_BUSY instead of "no report yet"), so keep the handle and
@@ -751,7 +800,7 @@ impl Writer {
 
     fn scan(&mut self) {
         self.scans_left -= 1;
-        self.next_scan = Instant::now() + Duration::from_secs(1);
+        self.next_scan = Instant::now() + RETRY_INTERVAL;
         let api = match self.api.as_mut() {
             Some(api) => api.refresh_devices().map(|()| &*api),
             None => HidApi::new().map(|api| &*self.api.insert(api)),
@@ -768,10 +817,7 @@ impl Writer {
                 log::info!("Xbox output over {:?}", pad.transport());
                 self.open
                     .store(1 + pad.transport() as u8, Ordering::Relaxed);
-                self.pad = Some(Box::new(pad));
-                self.sent = None;
-                self.scans_left = 0;
-                self.flush();
+                self.opened(Box::new(pad));
             }
             Some(Err(e)) => {
                 // No access (Linux without a udev rule): vibration stays with gilrs.
@@ -780,6 +826,23 @@ impl Writer {
             }
             None => {}
         }
+    }
+
+    fn opened(&mut self, pad: Box<dyn Handle>) {
+        self.pad = Some(pad);
+        self.retry_budget.opened(Instant::now());
+        self.sent = None;
+        self.scans_left = 0;
+        self.advance_rumble();
+        self.flush();
+    }
+
+    /// Play `rumble` next, instead of the one playing.
+    fn queue(&mut self, rumble: Rumble) {
+        self.rumble = rumble;
+        self.rumble.reverse();
+        self.step_end = None;
+        self.start_by = Instant::now() + RUMBLE_WAIT;
     }
 
     /// Keep a new lightbar colour (`None`: stop setting one): the motors may not have changed, so
@@ -791,7 +854,7 @@ impl Writer {
         }
     }
 
-    /// Move to the vibration's next step once this one is over.
+    /// Move to the vibration's next step once this one is over. Its first step starts with a pad open.
     fn advance_rumble(&mut self) {
         let now = Instant::now();
         match self.step_end {
@@ -799,6 +862,8 @@ impl Writer {
             Some(_) => {
                 self.rumble.pop();
             }
+            None if self.pad.is_none() => return,
+            None if self.start_by < now => self.rumble.clear(),
             None => {}
         }
         self.step_end = self.rumble.last().map(|&(_, length)| now + length);
@@ -841,15 +906,23 @@ impl Writer {
     }
     /// Drop a handle that hidapi failed on, and look for the pad again: one that slept or was
     /// unplugged may come back. Nothing is written through the old handle. The scan waits a second
-    /// like every other one: a pad that refuses every report would otherwise be opened, written to
-    /// and dropped thousands of times a second.
+    /// like every other one. Repeated rapid failures stop recovery until a connection change.
     fn lost(&mut self, why: &str) {
         log::info!("Xbox output closed: {why}");
         self.pad = None;
         self.sent = None;
         self.open.store(0, Ordering::Relaxed);
-        self.scans_left = SCAN_TRIES;
-        self.next_scan = Instant::now() + Duration::from_secs(1);
+        let now = Instant::now();
+        if let Some(next_scan) = self.retry_budget.reopen_at(now, RETRY_INTERVAL) {
+            self.scans_left = SCAN_TRIES;
+            self.next_scan = next_scan;
+        } else {
+            self.scans_left = 0;
+            log::warn!(
+                "Horizon: the pad opens for output and fails at once; \
+                 it is left alone until a controller comes or goes"
+            );
+        }
     }
 }
 
@@ -894,6 +967,33 @@ mod tests {
         (writer, writes)
     }
 
+    /// The game's frame doesn't wait for a writer busy with its pad, and the next writer starts only
+    /// once that one is done. What is sent meanwhile waits for it.
+    #[test]
+    fn a_retargeted_link_leaves_the_waiting_to_its_new_thread() {
+        let (finish, busy) = mpsc::channel::<()>();
+        let (said, order) = mpsc::channel();
+        let old = said.clone();
+        let mut link = Link::spawn(move |_, _| {
+            let finished = busy.recv_timeout(Duration::from_secs(10)).is_ok();
+            old.send(if finished { "old ended" } else { "waited for" })
+                .unwrap();
+        });
+        link.replace(move |_, rx| {
+            said.send("new started").unwrap();
+            if let Ok(Message::Scan) = rx.recv() {
+                said.send("new got it").unwrap();
+            }
+        });
+        link.scan();
+        finish.send(()).unwrap();
+        drop(link);
+        assert_eq!(
+            order.iter().collect::<Vec<_>>(),
+            ["old ended", "new started", "new got it"]
+        );
+    }
+
     #[test]
     fn a_failed_write_drops_the_pad_and_schedules_a_rescan() {
         let open = Arc::new(AtomicU8::new(1));
@@ -934,6 +1034,31 @@ mod tests {
         );
         assert!(writer.pad.is_some());
         assert_eq!(open.load(Ordering::Relaxed), 1);
+    }
+
+    /// A short vibration that comes before the pad is found plays in full once it is, unless that
+    /// took so long that it no longer belongs to anything.
+    #[test]
+    fn a_vibration_waits_for_the_pad_to_open_but_not_forever() {
+        let motors = Motors::levels(0.5, 0.25, [0.0; 2]);
+        for (late, first) in [(false, motors), (true, Motors::STOP)] {
+            let mut writer = Writer::new(Arc::new(AtomicU8::new(0)), Target::ANY);
+            writer.queue(vec![(motors, Duration::from_millis(1))]);
+            writer.advance_rumble();
+            std::thread::sleep(Duration::from_millis(5));
+            writer.advance_rumble();
+            if late {
+                writer.start_by = Instant::now() - Duration::from_millis(1);
+            }
+            let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            writer.opened(Box::new(FakePad {
+                writes: writes.clone(),
+                write_fails: false,
+            }));
+            assert_eq!(*writes.lock().unwrap(), vec![(first, None)]);
+            // Its time runs from there: the writer wakes to stop it.
+            assert_eq!(writer.step_end.is_some(), !late);
+        }
     }
 
     #[test]

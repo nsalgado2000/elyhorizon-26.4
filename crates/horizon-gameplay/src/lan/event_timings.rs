@@ -133,7 +133,7 @@ pub fn event_kind(event: &HostEvent) -> EventKind {
         HostEvent::Joined(c) => ("join", Some(*c), None),
         HostEvent::Left(g) => ("leave", None, Some(g.name.clone())),
         HostEvent::Packet(c, p) => (p.name(), Some(*c), None),
-        HostEvent::TickEnd(c) => ("tick end", Some(*c), None),
+        HostEvent::TickEnd(c, _) => ("tick end", Some(*c), None),
         HostEvent::InputCredits(_) => ("input credits", None, None),
         HostEvent::RawPayload(_) => ("raw payload", None, None),
         HostEvent::ClientInformation(c, _, _) => ("client settings", Some(*c), None),
@@ -141,6 +141,7 @@ pub fn event_kind(event: &HostEvent) -> EventKind {
         HostEvent::ChatSessionStarted(_) => ("chat session", None, None),
         HostEvent::Jump { conn, .. } => ("jump", Some(*conn), None),
         HostEvent::PlayerMove(c) => ("player move", Some(*c), None),
+        HostEvent::PacketHeard(c) => ("heard packet", Some(*c), None),
         HostEvent::PlayerMovePacket { conn, .. } => ("player move packet", Some(*conn), None),
         HostEvent::PlayerLoaded(c) => ("loaded", Some(*c), None),
         HostEvent::RecipeBookSettings { conn, .. } => ("recipe book", Some(*conn), None),
@@ -153,7 +154,6 @@ pub fn event_kind(event: &HostEvent) -> EventKind {
         HostEvent::PlayerChat { .. } => ("chat", None, None),
         HostEvent::Warn(_) => ("warning", None, None),
         HostEvent::Error(_) => ("error", None, None),
-        HostEvent::Ban { name, .. } => ("ban", None, Some(name.clone())),
     }
 }
 

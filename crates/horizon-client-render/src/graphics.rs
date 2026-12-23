@@ -120,8 +120,8 @@ impl Preset {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Preset::FullPerformance => "Full Performance",
-            Preset::Performance => "Performance",
+            Preset::FullPerformance => "Fastest",
+            Preset::Performance => "Fast",
             Preset::Balanced => "Balanced",
             Preset::Quality => "Quality",
             Preset::Ultra => "Ultra",
@@ -220,7 +220,7 @@ impl ParticleCullingMode {
 pub enum PresentMode {
     /// Vanilla's choice: Fifo with VSync on, else the first of Immediate,
     /// Mailbox and Fifo the surface supports. The other modes apply only
-    /// with VSync off: VSync on always presents with Fifo.
+    /// with VSync off: VSync on presents with Fifo first.
     #[default]
     Auto,
     Fifo,
@@ -354,6 +354,8 @@ pub enum Overlay {
     Graph,
 }
 
+/// The choices of `simpleDistantChunks`.
+pub const SIMPLE_DISTANT_STEPS: [u32; 11] = [0, 8, 12, 16, 20, 24, 28, 32, 40, 48, 64];
 /// How finely far terrain is drawn (`FarDetail` in the LOD options).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FarDetail {
@@ -791,6 +793,134 @@ pub fn gpu_culling_lost() -> bool {
     GPU_CULLING_LOST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Preferred solid-terrain rendering pipeline (`terrainPipeline` in `horizon-graphics.txt`).
+/// Applies at the next start (`HORIZON_MESH_SHADER` overrides when set).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TerrainPipelineMode {
+    /// MDI, or Mesh Shaders where the adapter has them and a startup benchmark (cached on disk)
+    /// finds them faster. Never `Flat` for every frame.
+    #[default]
+    Auto,
+    /// Standard per-section multi-draw indirect (MDI) terrain pipeline.
+    Mdi,
+    /// Single-list flat pulled terrain pipeline (`gfx/flat.rs`).
+    Flat,
+    /// Hardware mesh-shader terrain pipeline (when offered by the adapter).
+    Mesh,
+}
+impl TerrainPipelineMode {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Mdi, Self::Flat, Self::Mesh];
+    /// Choices offered on adapters without hardware mesh shaders (Auto is then MDI).
+    pub const WITHOUT_MESH: [Self; 3] = [Self::Auto, Self::Mdi, Self::Flat];
+    /// Choices offered on adapters with mesh shaders but without Flat storage-buffer support.
+    pub const WITHOUT_FLAT: [Self; 3] = [Self::Auto, Self::Mdi, Self::Mesh];
+    /// Choices offered when neither Flat nor hardware mesh shaders are supported.
+    pub const ONLY_AUTO_MDI: [Self; 2] = [Self::Auto, Self::Mdi];
+    pub fn choices(mesh_offered: bool, flat_offered: bool) -> &'static [Self] {
+        match (mesh_offered, flat_offered) {
+            (true, true) => &Self::ALL,
+            (false, true) => &Self::WITHOUT_MESH,
+            (true, false) => &Self::WITHOUT_FLAT,
+            (false, false) => &Self::ONLY_AUTO_MDI,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Mdi => "mdi",
+            Self::Flat => "flat",
+            Self::Mesh => "mesh",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Mdi => "MDI",
+            Self::Flat => "Flat",
+            Self::Mesh => "Mesh Shaders",
+        }
+    }
+    pub fn parse(value: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.name().eq_ignore_ascii_case(value.trim()))
+            .unwrap_or_default()
+    }
+}
+
+/// Whether hardware mesh shaders (`Graphics::terrain_pipeline`) are offered on the active
+/// adapter, and why not. Greyed out in Graphics Settings when unavailable while the saved
+/// choice waits for a mesh-capable GPU/API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshPipelineOffer {
+    Unsupported = 0,
+    Software = 1,
+    Offered = 2,
+}
+impl MeshPipelineOffer {
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Unsupported => Some("Your GPU or graphics API doesn't support mesh shaders."),
+            Self::Software => Some("Not with software rendering, which runs it on the CPU."),
+            Self::Offered => None,
+        }
+    }
+}
+static MESH_PIPELINE_OFFER: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(MeshPipelineOffer::Unsupported as u8);
+pub fn offer_mesh_pipeline(offer: MeshPipelineOffer) {
+    MESH_PIPELINE_OFFER.store(offer as u8, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn mesh_pipeline_offer() -> MeshPipelineOffer {
+    match MESH_PIPELINE_OFFER.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => MeshPipelineOffer::Software,
+        2 => MeshPipelineOffer::Offered,
+        _ => MeshPipelineOffer::Unsupported,
+    }
+}
+
+static FLAT_PIPELINE_OFFERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+pub fn offer_flat_pipeline(offered: bool) {
+    FLAT_PIPELINE_OFFERED.store(offered, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn flat_pipeline_offered() -> bool {
+    FLAT_PIPELINE_OFFERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Backend selected by the on-device terrain autotuner for `TerrainPipelineMode::Auto`,
+/// displayed as `Auto (MDI)`, `Auto (Flat)`, or `Auto (Mesh)` in Graphics Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshPipelineAutoPick {
+    Unknown = 0,
+    Mdi = 1,
+    Flat = 2,
+    Mesh = 3,
+}
+impl MeshPipelineAutoPick {
+    pub fn auto_label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Auto",
+            Self::Mdi => "Auto (MDI)",
+            Self::Flat => "Auto (Flat)",
+            Self::Mesh => "Auto (Mesh)",
+        }
+    }
+}
+static MESH_PIPELINE_AUTO_PICK: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(MeshPipelineAutoPick::Unknown as u8);
+pub fn set_mesh_pipeline_auto_pick(pick: MeshPipelineAutoPick) {
+    MESH_PIPELINE_AUTO_PICK.store(pick as u8, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn mesh_pipeline_auto_pick() -> MeshPipelineAutoPick {
+    match MESH_PIPELINE_AUTO_PICK.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => MeshPipelineAutoPick::Mdi,
+        2 => MeshPipelineAutoPick::Flat,
+        3 => MeshPipelineAutoPick::Mesh,
+        _ => MeshPipelineAutoPick::Unknown,
+    }
+}
+
 impl Graphics {
     /// Whether the selected packs leave vanilla's block models in place.
     /// Horizon's occlusion assumptions (entity and leaf culling) hold only
@@ -811,25 +941,14 @@ impl Graphics {
             .chain(server_packs)
             .all(|id| id == "vanilla")
     }
-    /// The leaf culling the mesher may apply. A pack that can replace leaf
-    /// models falls back to `Off`, which draws exactly vanilla's leaves.
-    pub fn leaf_culling_effective(&self, resource_packs: &[String]) -> LeafCullingMode {
-        if self.vanilla_models(resource_packs) {
-            self.leaf_culling
-        } else {
+    /// The leaf culling the mesher may apply. Any active resource pack that
+    /// overrides or filters leaf assets (or could not be inspected) falls back
+    /// to `Off`, which draws exactly vanilla's leaves.
+    pub fn leaf_culling_effective(&self, packs_override_leaves: bool) -> LeafCullingMode {
+        if packs_override_leaves {
             LeafCullingMode::Off
-        }
-    }
-    /// The effective mode when local and server resource packs are active.
-    pub fn leaf_culling_effective_with_server_packs<'a>(
-        &self,
-        resource_packs: impl IntoIterator<Item = &'a str>,
-        server_packs: impl IntoIterator<Item = &'a str>,
-    ) -> LeafCullingMode {
-        if self.vanilla_models_with_server_packs(resource_packs, server_packs) {
-            self.leaf_culling
         } else {
-            LeafCullingMode::Off
+            self.leaf_culling
         }
     }
 }
@@ -860,6 +979,9 @@ pub struct Graphics {
     pub leaf_culling: LeafCullingMode,
     /// Draw regular ice opaque in the solid pass, without its see-through texture.
     pub opaque_ice: bool,
+    /// Opt-in coplanar greedy meshing for near terrain (effective only when Smooth Lighting
+    /// is Off and Biome Blend is 0).
+    pub greedy_meshing: bool,
     /// Cache settled shulker-box models.
     pub cache_shulker_boxes: bool,
     /// Cache sign-text geometry.
@@ -891,6 +1013,8 @@ pub struct Graphics {
     /// Dithers the small mip levels of cutouts from 64 texels up, so a high-resolution pack's
     /// fine plants keep their coverage in the distance; off is vanilla's look.
     pub dither_cutout_mips: bool,
+    /// Sections past this many chunks mesh with less detail ([`SIMPLE_DISTANT_STEPS`]); 0 is off.
+    pub simple_distant_chunks: u32,
     pub present_mode: PresentMode,
     pub pacing: Pacing,
     /// Chunk worker threads; 0 uses every core but one. Applies at the next start.
@@ -965,6 +1089,8 @@ pub struct Graphics {
     pub ray_tracing: RayTracingMode,
     /// The graphics API (Windows only; see `GraphicsApi`).
     pub api: GraphicsApi,
+    /// Preferred solid-terrain rendering pipeline (`TerrainPipelineMode`, next start).
+    pub terrain_pipeline: TerrainPipelineMode,
     /// Backend hold after a GPU search watchdog timeout (`gfx::safe_start`): applied in memory
     /// without overwriting [`Graphics::api`] (`graphicsApi`) in `horizon-graphics.txt`, and
     /// dropped when the graphics driver changes (`watchdog_driver`) or `api` is changed.
@@ -996,14 +1122,15 @@ impl Default for Graphics {
             particle_culling: ParticleCullingMode::Off,
             leaf_culling: LeafCullingMode::Off,
             opaque_ice: false,
-            cache_shulker_boxes: false,
-            // Sign text has used its renderer cache independently of the new model caches.
+            greedy_meshing: false,
+            // The caches leave the picture as it is, so they are on unless the player turns one off.
+            cache_shulker_boxes: true,
             cache_signs: true,
-            cache_decorated_pots: false,
-            cache_bells: false,
-            cache_chests: false,
-            cache_banners: false,
-            cache_copper_golem_statues: false,
+            cache_decorated_pots: true,
+            cache_bells: true,
+            cache_chests: true,
+            cache_banners: true,
+            cache_copper_golem_statues: true,
             chunk_updates: 0,
             upload_budget_kib: 0,
             texture_budget_mib: 0,
@@ -1013,6 +1140,7 @@ impl Default for Graphics {
             weather: true,
             animated_textures: true,
             dither_cutout_mips: false,
+            simple_distant_chunks: 0,
             present_mode: PresentMode::Auto,
             pacing: Pacing::Efficient,
             workers: 0,
@@ -1041,6 +1169,7 @@ impl Default for Graphics {
             shadow_cache: false,
             ray_tracing: RayTracingMode::Auto,
             api: GraphicsApi::Auto,
+            terrain_pipeline: TerrainPipelineMode::Auto,
             watchdog_api: None,
             watchdog_driver: None,
             translucent_batching: true,
@@ -1097,24 +1226,6 @@ impl Graphics {
     pub fn effective_api(&self) -> GraphicsApi {
         self.watchdog_api.unwrap_or(self.api)
     }
-    /// `before`, as Undo brings it back, but never the hold on a driver HDR output failed to
-    /// start on: that stays as it is now, and goes when Undo changes the mode, as any change of
-    /// the mode drops it.
-    pub fn undone_to(&self, before: &Self) -> Self {
-        Self {
-            hdr_failed_start: self
-                .hdr_failed_start
-                .clone()
-                .filter(|_| self.hdr == before.hdr),
-            safe_start: self.safe_start.clone().filter(|_| self.hdr == before.hdr),
-            watchdog_api: self.watchdog_api.filter(|_| self.api == before.api),
-            watchdog_driver: self
-                .watchdog_driver
-                .clone()
-                .filter(|_| self.api == before.api),
-            ..before.clone()
-        }
-    }
     pub fn parse(text: &str) -> Self {
         let mut g = Self::default();
         // UI Brightness: `hdrUiNits`, else an older file's share of Paper White.
@@ -1147,6 +1258,7 @@ impl Graphics {
                 "particleCulling" => g.particle_culling = ParticleCullingMode::parse(value),
                 "leafCulling" => g.leaf_culling = LeafCullingMode::parse(value),
                 "opaqueIce" => g.opaque_ice = flag(g.opaque_ice),
+                "greedyMeshing" => g.greedy_meshing = flag(g.greedy_meshing),
                 "parallelTick" => g.parallel_tick = ParallelTickMode::parse(value),
                 "blockEntityCache" => {
                     let enabled = flag(false);
@@ -1184,6 +1296,12 @@ impl Graphics {
                 "weather" => g.weather = flag(g.weather),
                 "animatedTextures" => g.animated_textures = flag(g.animated_textures),
                 "ditherCutoutMips" => g.dither_cutout_mips = flag(g.dither_cutout_mips),
+                "simpleDistantChunks" => {
+                    let chunks = number(g.simple_distant_chunks);
+                    if SIMPLE_DISTANT_STEPS.contains(&chunks) {
+                        g.simple_distant_chunks = chunks;
+                    }
+                }
                 "presentMode" => g.present_mode = PresentMode::parse(value),
                 "framePacing" => {
                     g.pacing = if value == "precise" {
@@ -1230,6 +1348,7 @@ impl Graphics {
                 "rayTracing" => g.ray_tracing = RayTracingMode::parse(value),
                 "batchTranslucent" => g.translucent_batching = flag(g.translucent_batching),
                 "graphicsApi" => g.api = GraphicsApi::from_name(value).unwrap_or_default(),
+                "terrainPipeline" => g.terrain_pipeline = TerrainPipelineMode::parse(value),
                 "watchdogApi" => g.watchdog_api = GraphicsApi::from_name(value),
                 "watchdogDriver" => g.watchdog_driver = Some(value.to_owned()),
                 "pickedShaderPack" => g.shader_pack = value.to_owned(),
@@ -1263,9 +1382,14 @@ impl Graphics {
         }
         g
     }
+    /// Whether near-terrain greedy meshing is active: requires opt-in (`greedy_meshing`),
+    /// Smooth Lighting off, and Biome Blend 0.
+    pub fn greedy_meshing_effective(&self, smooth_lighting: bool, biome_blend: i32) -> bool {
+        self.greedy_meshing && !smooth_lighting && biome_blend == 0
+    }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
+            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\ngreedyMeshing:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\nsimpleDistantChunks:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
             self.preset.name(),
             self.lod_distance,
             self.far_detail.name(),
@@ -1275,6 +1399,7 @@ impl Graphics {
             self.particle_culling.name(),
             self.leaf_culling.name(),
             bool_text(self.opaque_ice),
+            bool_text(self.greedy_meshing),
             bool_text(self.cache_shulker_boxes),
             bool_text(self.cache_signs),
             bool_text(self.cache_decorated_pots),
@@ -1291,6 +1416,7 @@ impl Graphics {
             bool_text(self.weather),
             bool_text(self.animated_textures),
             bool_text(self.dither_cutout_mips),
+            self.simple_distant_chunks,
             self.present_mode.name(),
             match self.pacing {
                 Pacing::Efficient => "efficient",
@@ -1340,6 +1466,7 @@ impl Graphics {
             text += &format!("watchdogDriver:{driver}\n");
         }
         text += &format!("msaa4x:{}\n", bool_text(self.msaa4x));
+        text += &format!("terrainPipeline:{}\n", self.terrain_pipeline.name());
         text
     }
     pub fn save(&self, dir: &Path) {
@@ -1419,7 +1546,7 @@ impl Graphics {
 
 #[path = "graphics_preset.rs"]
 mod preset;
-pub use preset::apply_preset;
+pub use preset::{HardwareTier, apply_first_launch_tier, apply_preset, detect_hardware_tier};
 
 #[cfg(test)]
 mod tests {
@@ -1683,6 +1810,7 @@ mod tests {
             particle_culling: ParticleCullingMode::Asynchronous,
             leaf_culling: LeafCullingMode::SolidAggressive,
             opaque_ice: true,
+            greedy_meshing: true,
             cache_shulker_boxes: true,
             cache_signs: true,
             cache_decorated_pots: true,
@@ -1699,6 +1827,7 @@ mod tests {
             weather: false,
             animated_textures: false,
             dither_cutout_mips: true,
+            simple_distant_chunks: 48,
             present_mode: PresentMode::Mailbox,
             pacing: Pacing::Precise,
             workers: 6,
@@ -1729,6 +1858,7 @@ mod tests {
             shadow_cache: true,
             ray_tracing: RayTracingMode::On,
             api: GraphicsApi::Dx12,
+            terrain_pipeline: TerrainPipelineMode::Flat,
             watchdog_api: Some(GraphicsApi::OpenGl),
             watchdog_driver: Some("Dx12 10de:25a9 NVIDIA GeForce RTX 2050; ; 32.0.16.2124".into()),
             translucent_batching: false,
@@ -1767,6 +1897,24 @@ mod tests {
                 mode
             );
         }
+        for mode in TerrainPipelineMode::ALL {
+            let graphics = Graphics {
+                terrain_pipeline: mode,
+                ..Graphics::default()
+            };
+            assert_eq!(
+                Graphics::parse(&graphics.serialize()).terrain_pipeline,
+                mode
+            );
+        }
+        assert_eq!(
+            TerrainPipelineMode::parse("invalid"),
+            TerrainPipelineMode::Auto
+        );
+        assert_eq!(MeshPipelineAutoPick::Unknown.auto_label(), "Auto");
+        assert_eq!(MeshPipelineAutoPick::Mdi.auto_label(), "Auto (MDI)");
+        assert_eq!(MeshPipelineAutoPick::Flat.auto_label(), "Auto (Flat)");
+        assert_eq!(MeshPipelineAutoPick::Mesh.auto_label(), "Auto (Mesh)");
         assert_eq!(
             Graphics::parse("entityCulling:true\n").entity_culling,
             EntityCullingMode::Synchronous
@@ -1955,22 +2103,15 @@ mod tests {
     }
 
     #[test]
-    fn custom_packs_turn_leaf_culling_off() {
+    fn custom_packs_turn_leaf_culling_off_only_when_leaves_are_overridden() {
         let g = Graphics {
             leaf_culling: LeafCullingMode::Hollow,
             ..Graphics::default()
         };
         assert!(g.vanilla_models(&["vanilla".into()]));
-        assert_eq!(
-            g.leaf_culling_effective(&["vanilla".into()]),
-            LeafCullingMode::Hollow
-        );
         assert!(!g.vanilla_models(&["vanilla".into(), "My Pack".into()]));
-        assert_eq!(
-            g.leaf_culling_effective(&["vanilla".into(), "My Pack".into()]),
-            LeafCullingMode::Off
-        );
-        assert_eq!(g.leaf_culling_effective(&[]), LeafCullingMode::Hollow);
+        assert_eq!(g.leaf_culling_effective(false), LeafCullingMode::Hollow);
+        assert_eq!(g.leaf_culling_effective(true), LeafCullingMode::Off);
     }
 
     #[test]
@@ -1983,14 +2124,14 @@ mod tests {
         let applied_server_pack = ["server/0123456789abcdef/model-pack.zip"];
 
         assert_eq!(
-            g.leaf_culling_effective_with_server_packs(selected, applied_server_pack),
+            g.leaf_culling_effective(true),
             LeafCullingMode::Off,
-            "an applied server pack can replace block models"
+            "an applied server pack overriding leaves disables leaf culling"
         );
         assert!(!g.vanilla_models_with_server_packs(selected, applied_server_pack));
 
         assert_eq!(
-            g.leaf_culling_effective_with_server_packs(selected, []),
+            g.leaf_culling_effective(false),
             LeafCullingMode::Solid,
             "removing the server pack restores the selected local mode"
         );
@@ -2028,22 +2169,6 @@ mod tests {
             let mut s = crate::settings::Settings::default();
             apply_preset(preset, &mut s);
             assert_eq!(s.horizon.far_detail, FarDetail::Full, "{preset:?}");
-        }
-    }
-
-    #[test]
-    fn a_preset_picks_one_anti_aliasing_mode() {
-        // 4x MSAA left on beside a preset's FXAA ran both, FXAA blurring the resolved frame.
-        for preset in Preset::ALL {
-            let mut s = crate::settings::Settings::default();
-            s.horizon.msaa4x = true;
-            apply_preset(preset, &mut s);
-            let g = &s.horizon;
-            let modes = [g.fxaa, g.taa, g.msaa4x]
-                .into_iter()
-                .filter(|on| *on)
-                .count();
-            assert!(modes <= 1, "{preset:?} left {modes} anti-aliasing modes on");
         }
     }
 

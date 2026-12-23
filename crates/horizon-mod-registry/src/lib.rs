@@ -9,6 +9,7 @@ mod archive;
 pub mod github;
 pub mod page;
 pub mod ratings;
+mod signed_index;
 
 use axum::{
     Extension, Json, Router,
@@ -164,6 +165,7 @@ struct Inner {
     ratings: Mutex<Ratings>,
     /// `GET /api/mods/ratings`' body, and when it was made.
     totals: Mutex<Option<(Instant, String)>>,
+    signed_index: signed_index::Cache,
 }
 
 impl App {
@@ -171,6 +173,7 @@ impl App {
     pub fn new(config: Config) -> Result<App, String> {
         let ratings = Ratings::open(&config.database)
             .map_err(|e| format!("{}: {e}", config.database.display()))?;
+        let signed_index = signed_index::Cache::new(&config.database);
         Ok(App(Arc::new(Inner {
             config,
             recent: Mutex::default(),
@@ -180,6 +183,7 @@ impl App {
             poll_windows: Mutex::default(),
             ratings: Mutex::new(ratings),
             totals: Mutex::default(),
+            signed_index,
         })))
     }
 }
@@ -202,6 +206,7 @@ pub fn router(app: App) -> Router {
         .route("/api/mods/auth/logout", post(logout))
         .route("/api/mods/me", get(me))
         .route("/api/mods/ratings", get(totals))
+        .route("/api/mods/index", get(signed_index::serve))
         .route("/api/mods/{id}/rating", get(my_rating).post(rate))
         .route(
             "/api/mods/submit",
@@ -923,6 +928,42 @@ pub fn update_trailer(
     )
 }
 
+/// The project's source address: one https:// URL. The review pull request's body shows it as
+/// inline code in a table cell, so nothing in it may close the code, end the cell or start a line.
+fn check_source(source: &str) -> Result<(), String> {
+    const REFUSED: &str = "the source must be one https:// address of the code";
+    if source
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || "<>|`".contains(c))
+    {
+        return Err(REFUSED.into());
+    }
+    // Lowercase scheme only, as the index's own https check wants it: `Url::parse` would
+    // accept `HTTPS://` and let the submission fail later instead of here.
+    match url::Url::parse(source) {
+        Ok(url)
+            if source.starts_with("https://")
+                && url.scheme() == "https"
+                && url.host_str().is_some_and(|h| !h.is_empty()) =>
+        {
+            Ok(())
+        }
+        _ => Err(REFUSED.into()),
+    }
+}
+
+/// A form field the review pull request's body shows as inline code in a table cell: one line,
+/// with no backtick to close the code and no `|` to end the cell.
+fn check_shown(field: &str, value: &str) -> Result<(), String> {
+    if value
+        .chars()
+        .any(|c| c.is_control() || c == '`' || c == '|')
+    {
+        return Err(format!("the {field} is one line, without ` or |"));
+    }
+    Ok(())
+}
+
 /// The submission, past its checks: the entry written on a new branch and a
 /// pull request opened. Returns the pull request's address.
 pub fn publish(
@@ -940,9 +981,9 @@ pub fn publish(
         return Err(bad("an id is 1 to 64 of a-z, 0-9 and _"));
     }
     page::check_form(form, &kind).map_err(bad)?;
-    if !form.source.trim().starts_with("https://") {
-        return Err(bad("the source must be an https:// address of the code"));
-    }
+    check_source(form.source.trim()).map_err(bad)?;
+    check_shown("version", form.version.trim()).map_err(bad)?;
+    check_shown("game", form.game.trim()).map_err(bad)?;
     if form.name.trim().is_empty() || form.license.trim().is_empty() {
         return Err(bad("a project needs a name and a licence"));
     }
@@ -995,6 +1036,10 @@ pub fn publish(
                 authors: form.authors.clone(),
                 owners: vec![login.to_owned()],
                 owner_ids: vec![user_id],
+                // The submission form names no primary project: companion
+                // groups are declared in the entry (= mods/<id>.toml) by
+                // hand, like a key change.
+                companion_of: None,
                 license: form.license.trim().to_owned(),
                 source: form.source.trim().to_owned(),
                 icon: None,
@@ -1095,6 +1140,12 @@ pub fn publish(
         },
     )
     .map_err(|errors| bad(errors.join("; ")))?;
+    // A modpack manifest's dependency versions reach the review body too (the `requires`
+    // list below), and only their being non-empty was checked: hold them to the form
+    // fields' rule, before anything is staged or written.
+    for r in &project.versions[0].requires {
+        check_shown("dependency version", &r.version).map_err(bad)?;
+    }
     let text = entry.to_toml().map_err(bad)?;
     gh.stage(&format!("{sha256}.{extension}"), file)
         .map_err(github_down)?;
@@ -1161,12 +1212,12 @@ pub fn publish(
     let requires: Vec<String> = v
         .requires
         .iter()
-        .map(|r| format!("- needs {} {}", r.id, r.version))
+        .map(|r| format!("- needs {} `{}`", r.id, r.version))
         .collect();
     let body = format!(
         "<!-- submitted-by: {login} -->\n🤖 Submitted through [{site}]({public}/mods/submit) by @{login}. The form opens the pull request for \
          them: no maintainer or reviewer wrote it.\n\n\
-         | | |\n|---|---|\n| Project | `{id}` ({kind}, {new}) |\n| Version | {version} for {game} |\n| File | `{file}`, {size} bytes, SHA-256 `{sha256}` |\n| Signed | {signed} |\n| Source | {source} |\n\n{lists}\n\n\
+         | | |\n|---|---|\n| Project | `{id}` ({kind}, {new}) |\n| Version | `{version}` for `{game}` |\n| File | `{file}`, {size} bytes, SHA-256 `{sha256}` |\n| Signed | {signed} |\n| Source | `{source}` |\n\n{lists}\n\n\
          The checks below run the file's own checks again and, for a mod, a trial run in the sandbox. \
          Reviewers: read the source and the checks' report before you approve.",
         public = config.public_url,
@@ -1299,6 +1350,50 @@ pub struct NativeBuildQuery {
     pub key: String,
 }
 
+async fn native_build_status(
+    inner: &Inner,
+    key: &str,
+    base: &str,
+    target: &str,
+) -> Result<(bool, Json<serde_json::Value>), Refusal> {
+    let tag = native_build::release_tag(base);
+    let archive_name = native_build::archive(key, target);
+    let sig_name = native_build::signature(key, target);
+
+    let gh = inner.config.github.clone();
+    let tag_clone = tag.clone();
+    let archive_clone = archive_name.clone();
+
+    let exists =
+        tokio::task::spawn_blocking(move || gh.release_asset_exists(&tag_clone, &archive_clone))
+            .await
+            .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(github_down)?;
+
+    let base_url = format!(
+        "https://github.com/{}/releases/download/{}",
+        inner.config.github.repo, tag
+    );
+    let archive_url = format!("{base_url}/{archive_name}");
+    let sig_url = format!("{base_url}/{sig_name}");
+
+    if exists {
+        // A finished build no longer takes a running build's place.
+        inner.dispatched.lock().unwrap().remove(key);
+    }
+    let status = if exists { "ready" } else { "queued" };
+    let response = Json(json!({
+        "status": status,
+        "key": key,
+        "tag": tag,
+        "archive": archive_name,
+        "signature": sig_name,
+        "url": archive_url,
+        "sig_url": sig_url,
+    }));
+    Ok((exists, response))
+}
+
 async fn request_native_build(
     State(app): State<App>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -1343,47 +1438,10 @@ async fn request_native_build(
     let request = BuildRequest::new(&payload.target, &payload.base, mods).map_err(bad)?;
 
     let key = request.key();
-    let tag = native_build::release_tag(&request.base);
-    let archive_name = native_build::archive(&key, &request.target);
-    let sig_name = native_build::signature(&key, &request.target);
-
-    let gh = inner.config.github.clone();
-    let tag_clone = tag.clone();
-    let archive_clone = archive_name.clone();
-
-    let exists =
-        tokio::task::spawn_blocking(move || gh.release_asset_exists(&tag_clone, &archive_clone))
-            .await
-            .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(github_down)?;
-
-    let base_url = format!(
-        "https://github.com/{}/releases/download/{}",
-        inner.config.github.repo, tag
-    );
-    let archive_url = format!("{base_url}/{archive_name}");
-    let sig_url = format!("{base_url}/{sig_name}");
-
-    let queued = Json(json!({
-        "status": "queued",
-        "key": key,
-        "tag": tag,
-        "archive": archive_name,
-        "signature": sig_name,
-        "url": archive_url,
-        "sig_url": sig_url,
-    }));
+    let (exists, response) =
+        native_build_status(&inner, &key, &request.base, &request.target).await?;
     if exists {
-        inner.dispatched.lock().unwrap().remove(&key);
-        return Ok(Json(json!({
-            "status": "ready",
-            "key": key,
-            "tag": tag,
-            "archive": archive_name,
-            "signature": sig_name,
-            "url": archive_url,
-            "sig_url": sig_url,
-        })));
+        return Ok(response);
     }
 
     // The same build dispatched recently is still on its way; otherwise this request takes one of
@@ -1395,7 +1453,7 @@ async fn request_native_build(
             .get(&key)
             .is_some_and(|(at, _)| at.elapsed() < DISPATCH_DEDUP_WINDOW)
         {
-            return Ok(queued);
+            return Ok(response);
         }
         let theirs = dispatched.values().filter(|(_, from)| *from == ip).count();
         if dispatched.len() >= BUILDS_RUNNING || theirs >= BUILDS_RUNNING_PER_ADDRESS {
@@ -1421,7 +1479,7 @@ async fn request_native_build(
     if dispatch.is_err() {
         inner.dispatched.lock().unwrap().remove(&key);
     }
-    dispatch.map(|()| queued)
+    dispatch.map(|()| response)
 }
 
 /// A native build request's mods checked against the registry, then its build dispatched.
@@ -1529,41 +1587,8 @@ async fn get_native_build(
         )));
     }
 
-    let tag = native_build::release_tag(&query.base);
-    let archive_name = native_build::archive(&query.key, &query.target);
-    let sig_name = native_build::signature(&query.key, &query.target);
-
-    let gh = app.0.config.github.clone();
-    let tag_clone = tag.clone();
-    let archive_clone = archive_name.clone();
-
-    let exists =
-        tokio::task::spawn_blocking(move || gh.release_asset_exists(&tag_clone, &archive_clone))
-            .await
-            .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(github_down)?;
-
-    let base_url = format!(
-        "https://github.com/{}/releases/download/{}",
-        app.0.config.github.repo, tag
-    );
-    let archive_url = format!("{base_url}/{archive_name}");
-    let sig_url = format!("{base_url}/{sig_name}");
-
-    if exists {
-        // A finished build no longer takes a running build's place.
-        app.0.dispatched.lock().unwrap().remove(&query.key);
-    }
-    let status = if exists { "ready" } else { "queued" };
-    Ok(Json(json!({
-        "status": status,
-        "key": query.key,
-        "tag": tag,
-        "archive": archive_name,
-        "signature": sig_name,
-        "url": archive_url,
-        "sig_url": sig_url,
-    })))
+    let (_, response) = native_build_status(&app.0, &query.key, &query.base, &query.target).await?;
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -1584,6 +1609,31 @@ mod tests {
             signed.split_once('.').unwrap().1
         );
         assert_eq!(unsign(key, &forged), None);
+    }
+
+    #[test]
+    fn a_source_or_field_cannot_break_out_of_the_review_body() {
+        assert_eq!(check_source("https://github.com/someone/mod"), Ok(()));
+        for source in [
+            "https://x/ <!--",
+            "https://x/<!--",
+            "https://x/\n| Signed | yes |",
+            "https://x/`[a](https://evil.invalid)`",
+            "https://x/|forged",
+            "http://example.com/",
+            "HTTPS://example.com/",
+            "javascript:alert(1)",
+            "https://",
+        ] {
+            assert!(check_source(source).is_err(), "{source:?} was taken");
+        }
+        assert_eq!(check_shown("game", "26.3"), Ok(()));
+        for game in ["26.3 <!--\n", "`x`", "26.3 | forged"] {
+            assert!(check_shown("game", game).is_err(), "{game:?} was taken");
+        }
+        // A modpack dependency's version is shown in the same body, under the same rule.
+        assert_eq!(check_shown("dependency version", "1.2.3"), Ok(()));
+        assert!(check_shown("dependency version", "1.2.3\n<!-- hidden").is_err());
     }
 
     #[test]

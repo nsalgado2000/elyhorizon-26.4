@@ -1,13 +1,14 @@
 name: parity-main
-# The vanilla harnesses on main, a batch of merges at a time (docs/release-flow.md#parity-on-main), on the Mac mini's
-# runner. One run at a time: merges that land while a run goes on wait in one pending run (GitHub keeps only the
-# newest), which checks every merge since main's last green parity-main (tools/parity_main.py base). On a failure the
+# The vanilla harnesses on main once a night, on the dedicated z2-mini Linux runner (docs/release-flow.md#parity-on-main):
+# those the merges since its last green run can affect (tools/parity_main.py base), a second look at main on another
+# machine than hosted parity's. A Nightly doesn't wait for it: it needs hosted parity's full run at its commit
+# (tools/parity_gate.py). On a failure the
 # failing harnesses run again at HEAD (tools/parity_main.py verdict): the run passes when they all pass then. The search
-# for the merge that broke them is not part of this run (tools/parity_main.py bisect, by hand). Releases ship only a
-# commit whose parity-main passed (tools/release_train.py), so nothing a harness catches reaches players.
+# for the merge that broke them is not part of this run (tools/parity_main.py bisect, by hand).
 on:
-  push:
-    branches: [main]
+  schedule:
+    # 02:17 in Berlin's winter, when few merges land: it takes 4-6 hours.
+    - cron: '17 1 * * *'
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,24 +23,30 @@ env:
 
 jobs:
   parity-main:
-    # A Mac mini runner of its own (ludovics-mac-mini-2 holds only this label since 2026-10-26): behind PR parity jobs
-    # this run waited 2 h while every merge replaced the pending one, and on the release runner a release then waited
-    # behind the next run. PR parity jobs have ludovics-mac-mini and playhorizon. Not playhorizon: its 4 CPUs
-    # make a core-crate run several times longer.
-    runs-on: [self-hosted, macOS, horizon-parity-main]
+    # This job only runs on main. The runner's private workspace contains Mojang files and is never used by PR parity.
+    if: >-
+      github.repository == 'horizon-rust/horizon' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, linux, horizon-parity-main]
     # A batch reruns up to ~670 harnesses: 89-234 min in the nine runs logged up to 2026-11-20 (then with the merge
     # search), the longest on a loaded Mac (an 85 min probe prebuild). After the oracle shim's key changes, its
-    # records are rebuilt once, which adds up to ~23 min to the first full run.
-    timeout-minutes: 360
+    # records are rebuilt once, which adds up to ~23 min to the first full run. On the Detroit runner all of it took
+    # 5 h 40 min on 2026-12-22 (a 150 min prebuild), and the next run's prebuild alone 180 min.
+    timeout-minutes: 480
     env:
       # This run's identity: tools/parity.py records it with the harnesses that failed (last-run.json), and the verdict
       # judges only a list this run wrote, never one an earlier run left when this batch stopped before writing its own.
       PARITY_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
-      # The probe prebuild's turn on the self-hosted Mac (tools/compile_lock.py), and the preparer build's in
-      # vanilla-data.sh: a pull request's parity job takes the turn only while this run neither waits for it nor holds
-      # it. This run waits at most 20 min in all, and its prebuild has 240 min (tools/parity.py PREBUILD_LIMIT): a
-      # prebuild that builds everything takes over 2 hours even alone. Of the job's 360 min, 120 remain beyond the
-      # prebuild's limit; after a full 20 min wait, 100 remain for setup and the harnesses.
+      # z2's source tree is root-owned and read-only. Prepared output and each job's writable copy live in the
+      # runner service's private data directory, never in the checked-out repository or a pull-request workspace.
+      HORIZON_SHARED_SOURCE: /srv/horizon-parity-main/source
+      HORIZON_PREPARED_CACHE: /srv/horizon-parity-main/cache
+      HORIZON_PERSISTENT_CACHE: 'true'
+      # tools/parity.py otherwise keeps its machine slots and shared passes beside the vanilla data, which is in the
+      # read-only source tree here.
+      PARITY_SHARED: /srv/horizon-parity-main/cache/parity-shared
+      # On Linux compile_lock.py is a no-op. The prebuild has 240 min (tools/parity.py PREBUILD_LIMIT): a prebuild that
+      # builds everything takes over 2 hours even alone. Of the job's 480 min, 240 remain beyond that limit.
       HORIZON_COMPILE_LOCK_ROLE: main
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,6 +63,11 @@ jobs:
         run: bash tools/ci/runner-env.sh
       - name: Vanilla data, and resources prepared by this preparer
         run: bash tools/ci/vanilla-data.sh
+      - name: Unit tests that need the vanilla data
+        # verify runs these on runners with no vanilla data, where they pass without checking anything (the script
+        # says how it keeps that from happening here). Before the harnesses, so a stale test fails fast.
+        timeout-minutes: 60
+        run: bash tools/ci/vanilla-unit-tests.sh "-p horizon-client -p horizon-client-lib"
       - name: Main's last green parity-main
         id: base
         env:

@@ -1,0 +1,148 @@
+name: Porte 26.4 Linux
+
+on:
+  push:
+    branches: [porte-26.4]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: porte-${{ github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  VERSION: 0.0.0-porte.${{ github.run_number }}
+  HORIZON_VERSION: 0.0.0-porte.${{ github.run_number }}
+  HORIZON_LAUNCHER_VERSION: 0.0.0-porte.${{ github.run_number }}
+  HORIZON_LAUNCHER_TAG: elyhorizon-v0.0.0-porte.${{ github.run_number }}
+  # Public Desktop registration shipped in Elyhorizon releases; not a secret.
+  HORIZON_ELY_CLIENT_ID: elyherizondesktop
+  HORIZON_TELEMETRY_URL: 'off'
+  HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
+  HORIZON_NO_AUDIO: '1'
+  APT: libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev libssl-dev pkg-config patchelf
+
+jobs:
+  validators:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.13' }
+      - name: Offline release validators
+        run: python -m unittest tests.test_ely_oauth_release tests.test_launcher_package
+      - name: Ely.by public registration
+        if: always()
+        run: python tools/check_ely_oauth.py
+      - name: Public files
+        if: always()
+        run: python tools/check_public_tree.py
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: launcher
+            cmd: cargo test --manifest-path launcher/Cargo.toml --release --locked --lib --bins --no-fail-fast
+          - name: auth
+            cmd: cargo test --profile fast --locked -p horizon-client-render --no-default-features --lib auth::tests
+    name: test ${{ matrix.name }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: sudo apt-get update && sudo apt-get install -y $APT
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            launcher -> target
+          shared-key: porte-test-${{ matrix.name }}
+          cache-on-failure: true
+      - name: Isolated homes
+        run: |
+          scratch=$(mktemp -d)
+          for key in HORIZON_HOME HORIZON_LAUNCHER_HOME XDG_DATA_HOME XDG_CONFIG_HOME HORIZON_LAUNCHER_TRASH HORIZON_LAUNCHER_CLIPBOARD HORIZON_LAUNCHER_DESKTOP; do
+            mkdir -p "$scratch/$key"; echo "$key=$scratch/$key" >> "$GITHUB_ENV"
+          done
+      - run: ${{ matrix.cmd }}
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: horizon-launcher
+            cmd: cargo build --manifest-path launcher/Cargo.toml --release --locked --bin horizon-launcher
+            out: launcher/target/release/horizon-launcher
+          - name: horizon-client
+            cmd: cargo build --release --locked -p horizon-game --bin horizon-client
+            out: target/release/horizon-client
+    name: build ${{ matrix.name }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: sudo apt-get update && sudo apt-get install -y $APT
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            launcher -> target
+          shared-key: porte-build-${{ matrix.name }}
+          cache-on-failure: true
+      - run: ${{ matrix.cmd }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}
+          path: ${{ matrix.out }}
+          if-no-files-found: error
+          retention-days: 3
+
+  package:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: sudo apt-get update && sudo apt-get install -y $APT
+      - uses: actions/download-artifact@v4
+        with: { path: bin, pattern: 'bin-*', merge-multiple: true }
+      - name: AppImage
+        run: |
+          set -euo pipefail
+          chmod +x bin/*
+          python3 tools/check_imports.py bin/horizon-client
+          bash packaging/linux/appimage.sh bin/horizon-launcher "$VERSION" dist bin/horizon-client
+          (cd dist && sha256sum *.AppImage > SHA256SUMS-linux)
+      - name: Verify the package
+        run: |
+          set -euo pipefail
+          image="$PWD/dist/Elyhorizon-$VERSION-linux-x86_64.AppImage"
+          expected="$HORIZON_ELY_CLIENT_ID"
+          unset HORIZON_ELY_CLIENT_ID
+          export HORIZON_LAUNCHER_HOME="$(mktemp -d)"
+          "$image" --appimage-extract-and-run --json account ely-status |
+            jq -e --arg id "$expected" '.bundled_client_id == $id and .flow == "authorization_code_pkce" and .client_secret_required == false'
+          appdir=$(mktemp -d)
+          (cd "$appdir" && "$image" --appimage-extract > /dev/null)
+          "$appdir/squashfs-root/usr/bin/horizon-client" --help | head -1 | tee help.txt
+          grep -F '26.4.1' help.txt
+          python3 tools/check_launcher_package.py --launcher "$image" --appimage --client "$appdir/squashfs-root/usr/bin/horizon-client" --client-id "$expected"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elyhorizon-26.4-linux
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

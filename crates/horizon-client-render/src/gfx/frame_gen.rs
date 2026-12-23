@@ -20,6 +20,8 @@ mod optical_flow;
 
 use super::external;
 use glam::{DMat4, DVec3, Mat4};
+
+use super::world_warp::{WarpedMotion, WorldWarp};
 use std::{
     sync::{
         Arc,
@@ -81,7 +83,7 @@ pub struct FrameGen {
     last: Option<Instant>,
     interval: Duration,
     /// The last frame's unjittered `view_proj` and camera.
-    previous: Option<(DMat4, DVec3)>,
+    previous: Option<(DMat4, DVec3, Option<WorldWarp>)>,
     /// The last frame's hand vertices and the bob and view they were drawn with.
     hand: Vec<crate::mesher::Vertex>,
     hand_view: Mat4,
@@ -100,14 +102,14 @@ pub struct FrameGen {
 
 /// What runs on the GPU for one screen size.
 struct Gpu {
-    /// The frame-generation frames' own post: its pipelines write their surface
-    /// format, where the renderer's `Post` writes the frame's (a pack's float
-    /// one). The groups it binds sample the same float textures.
+    /// The interpolated world goes onto HDR's float frame before tone mapping.
+    /// In SDR it goes straight to the surface, even for a pack with a float world.
     present: super::world_post::Post,
     present_world: wgpu::BindGroup,
     present_output: wgpu::BindGroup,
     size: [u32; 2],
     format: wgpu::TextureFormat,
+    present_format: wgpu::TextureFormat,
     flow: optical_flow::OpticalFlow,
     interpolation: interpolation::Interpolation,
     /// This frame's world at the screen's size, and bindings that copy it or the
@@ -125,11 +127,14 @@ pub struct Camera {
     pub depth: wgpu::TextureView,
     pub render_size: [u32; 2],
     pub jitter: [f32; 2],
-    /// This frame's unjittered clip space to the previous frame's, `None` without one.
-    pub reproject: Option<Mat4>,
+    /// This frame's unjittered clip space to the previous frame's, `None` without one, and the
+    /// same through a world warp when either frame is bent (`camera_motion`).
+    pub reproject: Option<(Mat4, WarpedMotion)>,
     pub near: f32,
     pub far: f32,
     pub fov_y: f32,
+    /// `WorldWarp::uniform` of the frame's warp, which moving things are drawn with.
+    pub world_warp: super::world_warp::WarpUniform,
 }
 
 impl FrameGen {
@@ -268,10 +273,21 @@ impl FrameGen {
 
     /// This frame's unjittered clip space to the last frame's, from their `view_proj`s
     /// (relative to `camera`); `None` on the first frame.
-    pub fn camera_motion(&mut self, view_proj: Mat4, camera: DVec3) -> Option<Mat4> {
+    pub fn camera_motion(
+        &mut self,
+        view_proj: Mat4,
+        camera: DVec3,
+        warp: Option<WorldWarp>,
+    ) -> Option<(Mat4, WarpedMotion)> {
         let current = view_proj.as_dmat4();
-        let previous = self.previous.replace((current, camera));
-        previous.map(|(p, pc)| super::world_post::reprojection(p, pc, current, camera).as_mat4())
+        let warp = warp.filter(WorldWarp::is_valid);
+        let previous = self.previous.replace((current, camera, warp));
+        previous.map(|(p, pc, pw)| {
+            (
+                super::world_post::reprojection(p, pc, current, camera).as_mat4(),
+                WarpedMotion::new((p, pc, pw), (current, camera, warp)),
+            )
+        })
     }
 
     /// Frames to draw the real and the made frame into, from the present thread's
@@ -292,7 +308,7 @@ impl FrameGen {
             if self
                 .offscreen_generated
                 .as_ref()
-                .is_none_or(|t| t.size() != real.size())
+                .is_none_or(|t| t.size() != real.size() || t.format() != config.format)
             {
                 self.offscreen_generated = Some(frame(device, config));
             }
@@ -325,13 +341,19 @@ impl FrameGen {
         device: &wgpu::Device,
         config: &wgpu::SurfaceConfiguration,
         format: wgpu::TextureFormat,
+        hdr: bool,
     ) -> wgpu::TextureView {
         let size = [config.width, config.height];
-        if self
-            .gpu
-            .as_ref()
-            .is_none_or(|g| g.size != size || g.format != format)
-        {
+        // Match the attachment selected by draw_generated for both the reset
+        // copy and the interpolated frame. The PQ surface is a later pass.
+        let present_format = if hdr {
+            format
+        } else {
+            config.format.remove_srgb_suffix()
+        };
+        if self.gpu.as_ref().is_none_or(|g| {
+            g.size != size || g.format != format || g.present_format != present_format
+        }) {
             let world = device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some("Frame generation world"),
@@ -349,15 +371,17 @@ impl FrameGen {
                         | wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default());
             let interpolation = interpolation::Interpolation::new(device, size);
-            let present = super::world_post::Post::new(device, config.format);
+            let present = super::world_post::Post::new(device, present_format);
             let present_world = present.bind(device, &world);
             let present_output = present.bind(device, interpolation.output());
             self.gpu = Some(Gpu {
                 size,
                 format,
+                present_format,
                 flow: optical_flow::OpticalFlow::new(device, size),
                 present,
                 present_world,
@@ -390,7 +414,6 @@ impl FrameGen {
     /// Draw the made frame's world onto `generated`. `peak`: on the float frame, the
     /// display's peak in paper whites (`OpticalFlow::dispatch`). Returns false when there is
     /// no made frame (the first after a reset): `generated` then holds this frame's world.
-    #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
         device: &wgpu::Device,
@@ -402,7 +425,9 @@ impl FrameGen {
     ) -> bool {
         let gpu = self.gpu.as_mut().expect("world() ran this frame");
         let reset = gpu.reset || camera.reproject.is_none();
-        let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
+        let (reproject, warped) = camera
+            .reproject
+            .unwrap_or((Mat4::IDENTITY, bytemuck::Zeroable::zeroed()));
         let motion = self
             .motion
             .as_mut()
@@ -414,6 +439,8 @@ impl FrameGen {
             camera.jittered,
             camera.view_proj,
             reproject * camera.view_proj,
+            camera.world_warp,
+            warped,
         );
         let object_motion = motion.draw(device, encoder, &camera.depth);
         gpu.flow
@@ -428,6 +455,7 @@ impl FrameGen {
                 render_size: camera.render_size,
                 jitter: camera.jitter,
                 reproject,
+                motion: warped,
                 object_motion: &object_motion,
                 near: camera.near,
                 far: camera.far,
@@ -525,7 +553,9 @@ impl super::Renderer {
         (view_target, target, generated): (&wgpu::TextureView, &wgpu::Texture, &wgpu::Texture),
     ) -> bool {
         let format = self.output.frame.format;
-        let world = self.frame_gen.world(&self.device, &self.config, format);
+        let world = self
+            .frame_gen
+            .world(&self.device, &self.config, format, self.hdr.is_some());
         // A native pack composes the picture itself: its post chain ran in the
         // frame (`run_post` on the scaled world), and its output pass replaces
         // the engine's resolve wherever the picture lands — the frame's world
@@ -538,6 +568,7 @@ impl super::Renderer {
             .then(|| {
                 (self.world_post).resolve_taa_staged(
                     &self.device,
+                    &self.queue,
                     &mut self.uploads,
                     encoder,
                     self.own_timing.as_mut(),
@@ -548,14 +579,26 @@ impl super::Renderer {
                 let fxaa = (native_tonemap && engine_resolve && self.world_post.antialias)
                     .then(|| self.world_post.resolved(&self.device))
                     .flatten()?;
-                self.world_post
-                    .finish(&mut self.uploads, encoder, &fxaa, self.own_timing.as_mut());
+                self.world_post.finish(
+                    &self.device,
+                    &self.queue,
+                    &mut self.uploads,
+                    encoder,
+                    &fxaa,
+                    self.own_timing.as_mut(),
+                );
                 Some(fxaa)
             });
         if !native_tonemap {
             let timing = self.own_timing.as_mut();
-            self.world_post
-                .finish(&mut self.uploads, encoder, &world, timing);
+            self.world_post.finish(
+                &self.device,
+                &self.queue,
+                &mut self.uploads,
+                encoder,
+                &world,
+                timing,
+            );
         } else {
             let native = self.external.as_mut().expect("checked above");
             native.run_output(external::WorldOutput {
@@ -633,8 +676,8 @@ impl super::Renderer {
     }
 }
 
-/// A frame to draw into, like the swapchain's. The 8-bit surface format: the pack's
-/// output pass and the overlays both draw their picture at it, as on the swapchain.
+/// A frame to present in the swapchain's format. With HDR this receives
+/// the last pass, after the world and overlays have been drawn.
 fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Frame generation frame"),
@@ -652,6 +695,7 @@ fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Te
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
         view_formats: &config.view_formats,
+        texture_binding_view_dimension: None,
     })
 }
 

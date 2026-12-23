@@ -185,7 +185,7 @@ fn exercise(
         assert_eq!(level.block_state(start), block, "refused block stays");
     }
     if popped {
-        assert_ne!(level.block_state(start), block, "bed pops");
+        assert_ne!(level.block_state(start), block, "popped");
     }
     if moved {
         if client {
@@ -303,12 +303,13 @@ fn piston_push_reaction_parts_cache_reload_and_replay() {
                         registry,
                         chest,
                         client,
-                        false,
+                        true,
                         false,
                         false,
                     );
                     let bedrock = registry.default_state("minecraft:bedrock").unwrap();
-                    // Every reaction loses to the hardness refusal, including popped.
+                    // Every reaction loses to the hardness refusal but popped, which
+                    // `PistonStructureResolver.resolve` asks for after it.
                     for reaction in 0..5 {
                         unbreakable.store(reaction, Ordering::Relaxed);
                         game.resolve_parts().unwrap();
@@ -318,7 +319,7 @@ fn piston_push_reaction_parts_cache_reload_and_replay() {
                             bedrock,
                             client,
                             false,
-                            false,
+                            reaction == 2,
                             false,
                         );
                     }
@@ -444,10 +445,11 @@ fn piston_push_reaction_real_block_entity_payload_lifecycle() {
         NAME,
         FLAG,
         &[
-            "push-refused",
+            "push-no-answer",
             "push-carry",
-            "push-false",
+            "push-veto-ignored",
             "push-pull-refused",
+            "push-pull-false",
             "push-pull-carry",
             "ignore-refused",
             "ignore-carry",
@@ -460,7 +462,6 @@ fn piston_push_reaction_real_block_entity_payload_lifecycle() {
     let case = std::env::var(FLAG).unwrap();
     let popped = case == "popped";
     let carry = case.ends_with("-carry");
-    let moves = carry && case != "immovable-carry";
     let reaction = if case == "immovable-carry" {
         PushReaction::Immoveable
     } else if popped {
@@ -472,6 +473,9 @@ fn piston_push_reaction_real_block_entity_payload_lifecycle() {
     } else {
         PushReaction::Push
     };
+    // In-line Push carries this live chest without consulting the carry hook.
+    let push_only = reaction == PushReaction::Push;
+    let moves = push_only || (carry && case != "immovable-carry");
     let asks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mods: Mods = vec![ModEntry::new(
         "payload",
@@ -479,7 +483,7 @@ fn piston_push_reaction_real_block_entity_payload_lifecycle() {
             reaction,
             carry: if carry {
                 Some(true)
-            } else if case == "push-false" {
+            } else if matches!(case.as_str(), "push-veto-ignored" | "push-pull-false") {
                 Some(false)
             } else {
                 None
@@ -511,6 +515,7 @@ fn piston_push_reaction_real_block_entity_payload_lifecycle() {
             });
             let mut slots = vec![None; 27];
             slots[4] = Some(ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:diamond".into(),
                 count: 7,
                 damage: 0,
@@ -564,7 +569,7 @@ fn piston_push_reaction_real_block_entity_payload_lifecycle() {
                 );
                 assert!(game.world.block_entities.get(&(3, 64, 2)).is_none());
             } else {
-                if case == "immovable-carry" {
+                if push_only || case == "immovable-carry" {
                     assert_eq!(asks.load(Ordering::Relaxed), 0);
                 } else {
                     assert!(asks.load(Ordering::Relaxed) > 0);
