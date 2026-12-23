@@ -48,7 +48,7 @@ jobs:
           - name: launcher
             cmd: cargo test --manifest-path launcher/Cargo.toml --release --locked --lib --bins --no-fail-fast
           - name: auth
-            cmd: cargo test --profile fast --locked -p horizon-client-render --no-default-features --lib auth::tests
+            cmd: cargo test --profile fast --locked -p horizon-client-render --no-default-features --lib -- auth::tests skins::tests && cargo test --profile fast --locked -p horizon-client-render --no-default-features --lib -- --ignored ely_live
     name: test ${{ matrix.name }}
     runs-on: ubuntu-22.04
     env:

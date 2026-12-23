@@ -59,6 +59,13 @@ pub fn profile_property_keys() -> &'static [RsaPublicKey] {
 }
 
 fn fetch_profile_property_keys() -> Vec<RsaPublicKey> {
+    // Ely.by signs its profiles with its own key, never Mojang's.
+    if crate::auth::using_ely() {
+        return http_get(ELY_PROPERTY_KEY)
+            .and_then(|der| RsaPublicKey::from_der(&der).ok())
+            .into_iter()
+            .collect();
+    }
     let Some(doc) = crate::auth::discovery().ok() else {
         return Vec::new();
     };
@@ -123,6 +130,10 @@ pub const ELY_TEXTURE_URIS: [&str; 8] = [
     "https://textures.minecraft.net/texture/{textureId}",
     "http://textures.minecraft.net/texture/{textureId}",
 ];
+
+/// The public key Ely.by signs `textures` properties with (DER), the one its
+/// authlib-injector metadata names as `signaturePublickey`.
+const ELY_PROPERTY_KEY: &str = "https://skinsystem.ely.by/signature-verification-key.der";
 
 /// `MinecraftServicesDiscoveryService`'s valid texture URIs: the discovery
 /// document's `profiles` / `getTexture` `validUris`, which
@@ -1943,6 +1954,30 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "contacts the public Ely.by skin service"]
+    fn ely_live_signature_verifies_with_the_ely_key() {
+        let key = super::http_get(super::ELY_PROPERTY_KEY).expect("Ely public key");
+        let keys = [super::RsaPublicKey::from_der(&key).unwrap()];
+        let body = super::http_get(
+            "https://authserver.ely.by/session/profile/ffc8fdc95824509e8a57c99b940fb996?unsigned=false",
+        )
+        .expect("Ely public profile");
+        let profile: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let property = &profile["properties"][0];
+        let value = property["value"].as_str().unwrap();
+        let signature = property["signature"].as_str();
+        assert!(signature.is_some());
+        assert_eq!(
+            super::verify_property(value, signature, &keys),
+            super::Signature::Signed
+        );
+        assert_eq!(
+            super::verify_property("forged", signature, &keys),
+            super::Signature::Invalid
+        );
+    }
+
     #[test]
     fn ely_textures_are_accepted_only_for_the_ely_allowlist() {
         use base64::Engine;

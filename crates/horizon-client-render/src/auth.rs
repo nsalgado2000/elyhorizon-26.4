@@ -889,7 +889,7 @@ mod tests {
         assert!(
             ready
                 .iter()
-                .any(|(id, rgba)| id == &location && rgba.len() == 64 * 64 * 4)
+                .any(|(id, rgba)| Some(id) == location.as_ref() && rgba.len() == 64 * 64 * 4)
         );
         std::fs::remove_dir_all(root).unwrap();
     }
