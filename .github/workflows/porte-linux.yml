@@ -7,10 +7,7 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  group: porte-${{ github.ref_name }}
-  cancel-in-progress: true
+  actions: read
 
 env:
   CARGO_INCREMENTAL: '0'
@@ -54,26 +51,34 @@ jobs:
             cmd: cargo test --profile fast --locked -p horizon-client-render --no-default-features --lib auth::tests
     name: test ${{ matrix.name }}
     runs-on: ubuntu-22.04
+    env:
+      SKIP: ${{ contains(github.event.head_commit.message, '[so-launcher]') && matrix.name == 'auth' }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - if: env.SKIP != 'true'
+        uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - run: sudo apt-get update && sudo apt-get install -y $APT
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: env.SKIP != 'true'
+        run: sudo apt-get update && sudo apt-get install -y $APT
+      - if: env.SKIP != 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: env.SKIP != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
             launcher -> target
           shared-key: porte-test-${{ matrix.name }}
           cache-on-failure: true
-      - name: Isolated homes
+      - if: env.SKIP != 'true'
+        name: Isolated homes
         run: |
           scratch=$(mktemp -d)
           for key in HORIZON_HOME HORIZON_LAUNCHER_HOME XDG_DATA_HOME XDG_CONFIG_HOME HORIZON_LAUNCHER_TRASH HORIZON_LAUNCHER_CLIPBOARD HORIZON_LAUNCHER_DESKTOP; do
             mkdir -p "$scratch/$key"; echo "$key=$scratch/$key" >> "$GITHUB_ENV"
           done
-      - run: ${{ matrix.cmd }}
+      - if: env.SKIP != 'true'
+        run: ${{ matrix.cmd }}
 
   build:
     strategy:
@@ -88,21 +93,30 @@ jobs:
             out: target/release/horizon-client
     name: build ${{ matrix.name }}
     runs-on: ubuntu-22.04
+    env:
+      # Only launcher/ changed: package reuses the game built by an earlier run.
+      SKIP: ${{ contains(github.event.head_commit.message, '[so-launcher]') && matrix.name == 'horizon-client' }}
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - if: env.SKIP != 'true'
+        uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - run: sudo apt-get update && sudo apt-get install -y $APT
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: env.SKIP != 'true'
+        run: sudo apt-get update && sudo apt-get install -y $APT
+      - if: env.SKIP != 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: env.SKIP != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
             launcher -> target
           shared-key: porte-build-${{ matrix.name }}
           cache-on-failure: true
-      - run: ${{ matrix.cmd }}
-      - uses: actions/upload-artifact@v4
+      - if: env.SKIP != 'true'
+        run: ${{ matrix.cmd }}
+      - if: env.SKIP != 'true'
+        uses: actions/upload-artifact@v4
         with:
           name: bin-${{ matrix.name }}
           path: ${{ matrix.out }}
@@ -119,6 +133,14 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y $APT
       - uses: actions/download-artifact@v4
         with: { path: bin, pattern: 'bin-*', merge-multiple: true }
+      - name: Reuse the game built by an earlier run
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          set -euo pipefail
+          [ -f bin/horizon-client ] && exit 0
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=bin-horizon-client&per_page=1" -q '.artifacts[0].workflow_run.id')
+          echo "game from run $run"
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -n bin-horizon-client -D bin
       - name: AppImage
         run: |
           set -euo pipefail

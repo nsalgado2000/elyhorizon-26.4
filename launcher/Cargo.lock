@@ -3078,6 +3078,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-antidupe"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "horizon-core",
+ "log",
+ "serde",
+ "sha2",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "horizon-assets"
 version = "0.1.0"
 dependencies = [
@@ -3102,6 +3114,7 @@ dependencies = [
 name = "horizon-core"
 version = "0.1.0"
 dependencies = [
+ "horizon-simd",
  "libm",
  "lz4_flex",
  "rustix",
@@ -3462,6 +3475,7 @@ name = "horizon-server-files"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "getrandom 0.3.4",
  "horizon-core",
  "horizon-java-properties",
@@ -3469,7 +3483,6 @@ dependencies = [
  "iana-time-zone",
  "log",
  "serde",
- "serde_json",
  "ureq",
  "url",
  "windows-sys 0.61.2",
@@ -3481,6 +3494,7 @@ version = "0.1.0"
 dependencies = [
  "dunce",
  "horizon-anticheat",
+ "horizon-antidupe",
  "horizon-core",
  "horizon-platform",
  "rustix",
@@ -3505,8 +3519,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-simd"
+version = "0.1.0"
+
+[[package]]
 name = "horizon-system"
 version = "0.1.0"
+dependencies = [
+ "horizon-threads",
+]
 
 [[package]]
 name = "horizon-telemetry"
