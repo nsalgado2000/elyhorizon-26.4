@@ -6432,10 +6432,11 @@ pub fn {f}("
             Ok(stale),
             true,
             &|_| panic!("stale session downloaded a file"),
+            &AtomicBool::new(false),
             &|_| {}
         )
         .is_err());
-        download_for(&pins, &dir, Ok(pass()), true, &fetch, &|_| {}).unwrap();
+        download_for(&pins, &dir, Ok(pass()), true, &fetch, &AtomicBool::new(false), &|_| {}).unwrap();
         assert_eq!(
             fs::read(dir.join("versions/26.3/26.3.jar")).unwrap(),
             b"fixture-client"
@@ -6446,7 +6447,7 @@ pub fn {f}("
         );
         // A damaged cached JAR is checked and fetched again, rather than trusted.
         fs::write(dir.join("versions/26.3/26.3.jar"), b"damaged").unwrap();
-        download_for(&pins, &dir, Ok(pass()), true, &fetch, &|_| {}).unwrap();
+        download_for(&pins, &dir, Ok(pass()), true, &fetch, &AtomicBool::new(false), &|_| {}).unwrap();
         assert_eq!(
             fs::read(dir.join("versions/26.3/26.3.jar")).unwrap(),
             b"fixture-client"
@@ -7753,6 +7754,7 @@ pub fn {f}("
             asset: Some(("https://example.com/launcher.zip".into(), 1)),
             prerelease: false,
             nightly: None,
+            minecraft: None,
         };
         assert_eq!(launcher_version("elyhorizon-v0.2.1"), Some("0.2.1"));
         assert!(launcher_update_from(&[upstream], "elyhorizon-v0.2.1").is_none());
