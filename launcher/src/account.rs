@@ -3125,7 +3125,8 @@ fn launch_for_game_with_refresh(
                     ..Launch::default()
                 })
             }
-            Check::DoesNot(_) => Err(NoOwner {
+            // Ely.by is always asked before play, so it never answers `Trusted`.
+            Check::DoesNot(_) | Check::Trusted(..) => Err(NoOwner {
                 keyring: Some(crate::i18n::tr(ely::EXPIRED).to_owned()),
             }),
         };
